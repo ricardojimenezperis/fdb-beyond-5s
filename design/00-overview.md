@@ -83,6 +83,14 @@ epoch.
 A Storage Server that survives transaction-system recovery may still
 serve older reads from its retained history. Recovery alone will not
 reset its local history or move its availability boundaries backwards.
+The Storage Server will buffer mutations received ahead of the known
+committed prefix. TLog peeks carry commit progress even when only periodic
+empty batches are running. A read can carry a verifiable GRV confirmation
+to advance the prefix in the same log generation. Recovery discards the
+invalid suffix of the buffer before confirmations from the next generation
+are used. The Storage Server stays live and keeps its current rows and
+history pages. Reads that need later versions wait until the surviving log
+has been confirmed and applied through the state they need.
 
 Historical pages, including spilled pages, will be deleted upon a Storage
 Server restart. The existing storage engine and TLogs will recover the

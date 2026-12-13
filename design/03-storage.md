@@ -22,8 +22,9 @@ bounded cleanup work. The Storage Server does not call
 `VersionedMap::compact()` for this reclamation.
 
 The paged-history path described below is not implemented yet. Its row codec,
-page pool, spill path, per-shard availability boundaries, shard transfer and
-end-to-end validation remain implementation work behind a configuration gate.
+page pool, spill path, per-shard availability boundaries, commit-gated mutation
+buffer, Redwood read visibility, shard transfer and end-to-end validation
+remain implementation work behind a configuration gate.
 This document supersedes the earlier draft based on two circular arrays and
 allocation-order recycling.
 
@@ -369,10 +370,11 @@ decodable per block rather than spanning unrelated logical pages.
 
 ### 5.1 Set and overwrite
 
-For `set(k, value)` at version `W`:
+Apply data mutations only once their versions are known to be committed
+(§10.4). For `set(k, value)` at version `W`:
 
-1. Read the current row for `k`, first from the current pending write set and
-   otherwise from the underlying store.
+1. Read the current row for `k` from the engine's latest applied state,
+   including changes made by earlier mutations in the same batch.
 2. Append that row's value or tombstone, `commitVersion` and previous link to
    the writable history page; set the page's `maxCommitVersion` to `W`.
 3. Obtain the appended record's `HistoryRef`.
@@ -388,10 +390,10 @@ previous = historyPage.append(old)
 currentHead(k) = encode(value, W, previous)
 ```
 
-If `k` is mutated again before the storage batch becomes durable, the second
-mutation reads the pending head installed by the first mutation and moves it to
-history in exactly the same way. There is still only one current head per key;
-all older states live in history pages.
+If `k` is mutated at a later commit version before the storage batch becomes
+durable, that mutation moves the first mutation's current head to history.
+Several mutations to `k` at the same commit version produce a single visible
+head and at most one historical predecessor for that version.
 
 ```text
 new value @W
@@ -780,9 +782,11 @@ For a point read at `rv`:
 
 1. Resolve the owning shard.
 2. Reject if `rv < oldestAvailableRV[shard]`.
-3. Read and decode the current row.
-4. If `commitVersion <= rv`, return its value or absence.
-5. Otherwise, follow `previous` references until a record containing `rv` is
+3. Wait until committed mutations needed for `rv` have been received and
+   applied, then recheck the shard and its availability boundary (§10.4).
+4. Read and decode the current row.
+5. If `commitVersion <= rv`, return its value or absence.
+6. Otherwise, follow `previous` references until a record containing `rv` is
    found or the chain establishes absence.
 
 A missing current entry means that the key has no retained history. A retained
@@ -791,9 +795,10 @@ versions are no longer servable.
 
 ### 9.2 Range reads
 
-Range scans enumerate current values and tombstone heads in key order. For each
-head they resolve the version visible at `rv`. Tombstones whose old histories
-are still retained therefore keep historically visible keys discoverable.
+Range scans use the same readiness and availability checks, then enumerate
+current values and tombstone heads in key order. For each head they resolve
+the version visible at `rv`. Tombstones whose old histories are still retained
+therefore keep historically visible keys discoverable.
 
 Once a tombstone is removed, no accepted range read may require the key it used
 to anchor.
@@ -852,8 +857,8 @@ shard.
 
 Historical pages are deliberately transient soft state:
 
-- the latest committed encoded rows remain durable through the existing
-  storage engine;
+- the engine recovers its last durable batch of encoded rows and the matching
+  applied-through version, then replays later committed mutations from the log;
 - memory and disk history pages are discarded on restart;
 - a new `HistoryEpoch` is created;
 - previous references from the old epoch are ignored;
@@ -896,15 +901,17 @@ The destination installs a new local placement table that resolves the same
 logical references to its own RAM pages or disk slots. `offset` and `length`
 remain unchanged. Physical slot positions never appear in a row reference.
 
-At the transfer barrier, the source detaches the shard's writable page from new
-appends and emits a transfer manifest. The destination copies and verifies the
+Choose a committed transfer barrier that the source has fully applied. At that
+barrier, the source detaches the shard's writable page from new appends and
+emits a transfer manifest. The destination copies and verifies the
 current rows, immutable logical history-page contents and logical metadata,
 rebuilds its local placement descriptors and block vectors, writes new physical
 block headers and checksums, and then replays later mutations while continuing
-the transferred logical page sequence. No row or logical page is recoded: a
-logical page may receive a different local `vector<BlockID>` at the destination
-while every row keeps the same `HistoryPageID`, offset and length. Routing
-changes only after every live reference resolves at the destination. The source
+the transferred logical page sequence, applying each later batch only when its
+version is known to be committed. A logical page may receive a different local
+`vector<BlockID>` at the destination while every row keeps the same
+`HistoryPageID`, offset and length. Routing changes only after every live
+reference resolves at the destination. The source
 retains or pins the transferred history until cutover and the handoff safety
 interval complete.
 
@@ -955,6 +962,131 @@ rows and do not affect correctness. Reference sharing and the extra transfer
 bytes must be measured; key-tagged repartitioning is a possible later
 optimization, not part of the initial format.
 
+### 10.4 Log recovery and uncommitted mutations
+
+A Storage Server can peek mutations from a TLog before the transaction system
+has made that version durable at the required logs. Recovery can keep some
+versions whose clients never received an acknowledgement. It discards the
+old-generation suffix above the recovery boundary. In the baseline, recent
+mutations live in `VersionedMap` while `updateStorage` advances local
+durability according to `desiredOldestVersion`.
+
+The baseline SS calls `rollback()` when it processes `lastEpochEndPrivateKey`
+from the recovery transaction and finds
+`restoredVersion < lastEpochEnd < fromVersion`. `restoredVersion` is the version
+from which this actor started, and `fromVersion` is initialized from
+`lastVersionWithData` for the current update. The handler also asserts that
+`storageVersion() <= lastEpochEnd`. An SS restored at 90 that already applied
+mutations through 105 therefore rolls back when the old epoch ends at 100.
+An SS that had only applied through 98 skips the rollback.
+
+`rollback()` raises `please_reboot`. The update path waits for an in-flight
+durable commit to finish, then the worker restarts the Storage Server actor
+in the same process with the same storage engine. The actor rebuilds its
+in-memory state from the local durable state and resumes replay from there.
+See the baseline [recovery marker handler](https://github.com/apple/foundationdb/blob/a443d3ee609211c47422b86e1d0a211674e96f5a/fdbserver/storageserver/storageserver.cpp#L9860-L9888)
+and [worker restart path](https://github.com/apple/foundationdb/blob/a443d3ee609211c47422b86e1d0a211674e96f5a/fdbserver/worker/worker.cpp#L1596-L1669).
+
+The paged-history path buffers the unapplied log suffix in version order,
+including mutations received before their commit is known. This is a mutation
+queue with a byte budget and backpressure. Frontier updates and recovery
+control messages must still make progress when that queue is full. Only the
+commit-gated apply path changes current rows, history pages and versioned shard
+state. Atomic operations and range clears are evaluated at apply time against
+the state produced by preceding committed mutations.
+
+Track four frontiers separately:
+
+- `receivedThrough`: the complete log prefix received for this Storage Server,
+  including versions with no mutations for its tag;
+- `knownCommittedThrough`: the committed prefix of the log generation the SS
+  is consuming, established by trusted commit information for that generation;
+- `appliedThrough`: the prefix installed in the engine's readable view and the
+  history chains. It can advance through `min(receivedThrough, knownCommittedThrough)`
+  after the corresponding batches have been fully applied;
+- `durableThrough`: the prefix whose current rows and matching recovery
+  position have been committed together by the local store. It can trail
+  `appliedThrough` while the engine batches disk writes. Log popping must
+  preserve the mutations needed to replay from that durable position.
+
+#### Commit confirmation from peeks and reads
+
+The background path takes `minKnownCommittedVersion` from `TLogPeekReply` via
+the log cursor. Empty peek replies can carry that frontier. With ordinary
+FoundationDB settings, commit proxies send periodic empty batches through the
+TLogs even in the absence of client writes. These batches carry commit progress
+from earlier batches, so the SS continues applying the committed tail when
+nobody reads. `MAX_COMMIT_BATCH_INTERVAL` controls the idle batching cadence
+(2 seconds by default, subject to the version-window caps). Propagation and
+availability can add delay.
+
+A read carries `readVersion`, which selects the requested snapshot, and can
+also carry a commit confirmation issued by the GRV proxy. The confirmation
+binds the cluster identity, log generation and committed-through version. The
+client forwards it unchanged. The SS verifies its authenticity and checks that
+its generation matches the log it has reconciled before using it to advance
+`knownCommittedThrough`. A token authenticated by the GRV proxy is one option.
+The encoding, issuer and verification scheme remain open. A client-supplied
+version and proxy ID alone provide no authentication.
+
+When the snapshot is already available, the SS reads it directly. Otherwise,
+a read at `v` can request application through
+`min(v, receivedThrough, knownCommittedThrough)` and waits until it can be
+answered at `v`, subject to normal read errors and timeouts. A higher commit
+frontier cannot supply missing mutations. The existing version-vector shortcut
+can use an earlier applied state only when the requested snapshot is within
+the confirmed prefix and the no-mutation guarantee covers the shard through
+that snapshot.
+
+An explicit `setReadVersion()` or a read without a usable confirmation can use
+the frontier already established by the SS. If commit confirmation is the
+remaining dependency, the SS can share one in-flight fresh GRV among waiting
+reads. Use a normal, non-provisional GRV without the causal-risky flag or the
+client cache, and match the source proxy to the generation being consumed.
+The commit proxy reports a successful commit to the sequencer before replying
+to the client, so a GRV begun after that reply can learn about the commit
+without another write. Peek plus this refresh works with the current read RPC
+and is the initial implementation. Forwarding a verified confirmation later
+removes the extra GRV on the read path.
+
+`fetchKeys()` must choose or verify a committed `fetchVersion` before using it
+as its source snapshot. The destination uses that same version to decide
+which mutations the copy already covers and where replay starts. If the source
+cannot serve the selected version, retry with a new committed snapshot and
+recompute the replay boundary.
+
+#### Recovery ordering
+
+Mutations and commit confirmations are associated with their log generation.
+A confirmation for a newer generation may arrive via peek or GRV before the
+SS has processed the transition. It must wait for the recovery boundary to be
+processed and the cursor to be reconciled with the surviving log. The recovery
+marker is processed as control information, independently of applying buffered
+user mutations.
+
+For example, generation A has a buffered mutation at 101, recovery sets
+`lastEpochEnd` to 100, and a read forwards a GRV of 200 from generation B.
+The SS first processes `lastEpochEndPrivateKey` and discards A's buffered
+mutations above 100. It reconciles the received prefix with the surviving log
+and then uses B's confirmation. Version 200 covers the recovered log and
+cannot validate A's discarded mutation at 101. Late replies from a superseded
+generation cannot advance the new frontier. The applied old-generation prefix
+must be at or below `lastEpochEnd`.
+
+If the SS had received through 105 but applied through 98, the transition
+discards the buffered old-generation mutations at 101–105. After reconciling
+the cursor, the SS applies any surviving mutations for its tag at 99–100 in
+log order, then continues into the new generation. The actor stays live with
+its current rows, historical pages and shard availability boundaries. It can
+serve already applied snapshots that remain available while reads that need
+later state wait for confirmation and application of the recovered log. An
+SS that actually restarts recovers its local durable state as described in
+§10.1.
+
+The uncommitted suffix is expected to be brief in steady state. Measure its
+size and age under load and recovery. This buffer is independent of the
+history-retention window and of the local storage commit cadence.
+
 ## 11. Integration strategy
 
 ### 11.1 Storage-engine boundary
@@ -997,19 +1129,20 @@ prefix and passes ordinary bytes to the selected engine. The read side wraps
 user value and retains the decoded `commitVersion` and `HistoryRef` for MVCC.
 Private Storage Server metadata keys are outside this row format.
 
-There is no `VersionedMap` in this path. The row codec and history pages are the
-only MVCC representation. Because current `IKeyValueStore` implementations do
-not uniformly expose uncommitted `set()` operations to `readValue()` and
-`readRange()`, the decorator keeps a non-versioned ordered pending write set
-until the underlying `commit()` completes. It contains at most one encoded
-current head per modified key plus current tombstones. It has no root per
-version, no versioned child pointers and no historical values; every displaced
-pending head is appended to the same history pages before replacement.
+The row codec and history pages provide MVCC without `VersionedMap`. The
+decorator reads one engine view for point, prefix and range operations. The log
+mutation buffer is outside that view. The engine must expose a complete applied
+batch to readers before the corresponding local disk commit finishes, with
+compatible visibility for mutations that read earlier changes in their batch.
+The SS publishes an applied version only once both its heads and their history
+are readable. Disk commits can still batch several applied versions.
 
-Point reads consult the pending write set before the durable store. Range reads
-merge the two ordered current-row sources, with the pending head winning for a
-duplicate key. Once a storage commit succeeds, the corresponding pending heads
-are removed unless a later batch has already replaced them.
+Redwood's point and range cursors currently open the pager's
+`getLastCommittedVersion()` snapshot. `set()` and `clear()` alone do not make
+their changes visible through those cursors. The first implementation must
+give Redwood a readable applied view independent of its durable snapshot. The
+row format and history policy stay above `IKeyValueStore`. Porting to another
+engine requires the same visibility contract.
 
 For `readValuePrefix(key, n)`, the wrapper asks the underlying store for enough
 bytes to cover the maximum encoded prefix plus `n`, decodes the prefix and
@@ -1058,15 +1191,21 @@ oracle; TSS and deterministic simulation supply system-level comparison.
 
 Suggested implementation stages:
 
-1. In-memory pages, non-versioned pending write set, point sets, point deletes
-   and point reads.
-2. `clearRange`, merged range reads and tombstone cleanup.
+1. In-memory pages, point sets, point deletes and point reads with a test
+   engine that exposes each applied batch.
+2. `clearRange`, range reads and tombstone cleanup.
 3. Bounded memory pool and page retirement.
 4. Fixed-slot disk pool, spill and asynchronous historical reads.
-5. Recovery, shard acquisition and tiny-capacity progress.
-6. Integration in a real Storage Server behind a configuration gate.
+5. Commit-gated mutation buffering, recovery, shard acquisition and
+   tiny-capacity progress.
+6. Redwood applied visibility and integration in a real Storage Server behind
+   a configuration gate, using peek and an SS-initiated GRV refresh with the
+   current read RPC.
 7. TSS and simulation comparison against an unmodified Storage Server.
 8. Connect cluster-wide minRV and capacity-aware admission.
+
+Forwarding GRV confirmations is a separate protocol change. Enable it once the
+SS can verify the confirmation and match it to its reconciled log generation.
 
 ## 12. Correctness invariants
 
@@ -1098,6 +1237,14 @@ Suggested implementation stages:
 14. Advancing `minRV` causes reclamation. Reclamation does not itself advance
     `minRV`; capacity eviction advances only the affected local availability
     boundary.
+15. The engine and history reflect only fully received, known-committed log
+    mutations. A read waits until its requested snapshot can be served. The
+    durable recovery position advances atomically with its engine state.
+16. Log recovery discards the invalid buffered suffix before the new
+    generation can advance application. A shard fetch starts from a committed
+    snapshot and replays from that same boundary.
+17. A read request can advance the commit frontier only with a verified GRV
+    confirmation for the reconciled log generation.
 
 ## 13. Validation plan
 
@@ -1147,6 +1294,24 @@ slot or return history below the new availability boundary.
 
 - Complete-history reference-model comparisons without `VersionedMap`.
 - Deterministic simulation with failures and shard movement.
+- Commit the last user write and leave the cluster idle. Verify that empty
+  commit batches and peeks bring the SS through that commit without a read.
+- Delay peek confirmation after acknowledging a write. Verify that a fresh GRV
+  unblocks waiting reads without another write, that concurrent waits share the
+  refresh, and that an authenticated confirmation on the read gives the same
+  result without that refresh once the protocol extension is enabled.
+- Exercise `setReadVersion()`, missing and forged confirmations, and a valid
+  commit frontier ahead of the received prefix. Verify that reads wait for the
+  exact snapshot and that the SS applies only the received, confirmed prefix.
+- Buffer an old-generation batch above `lastEpochEnd` and deliver a fresh GRV
+  from the new generation before the SS sees the recovery marker. Verify that
+  the discarded batch never reaches current rows, tombstones or history, that
+  the same SS can serve a retained snapshot during the transition, and that it
+  applies the surviving mutations in order. Test a late old-generation reply
+  and shard fetch across the same transition.
+- Delay Redwood's local disk commit while applying committed overwrites and
+  clears. Verify that point, prefix and range reads see the applied view, then
+  restart and verify replay from the durable recovery position.
 - TSS-style comparison where both implementations retain the requested
   snapshot.
 - Long-running reads whose history moves from RAM to disk.
@@ -1159,6 +1324,10 @@ slot or return history below the new availability boundary.
 Measure separately:
 
 - latest-value row-codec latency and underlying-store throughput;
+- queued mutation bytes, time awaiting commit confirmation and the lag between
+  applied and durable versions;
+- read wait time for commit confirmation, peek propagation time in an idle
+  cluster, and the rate of SS-initiated GRV refreshes;
 - resident historical point and range reads;
 - spilled historical point and range reads;
 - physical bytes read per requested historical byte;
@@ -1231,6 +1400,9 @@ reclamation driven by `minRV` and fixed-slot reuse.
 9. How the implementation reports per-shard `oldestAvailableRV` for routing and
    admission.
 10. Whether a later release should recover the disk history after restart.
+11. The format and authentication of the GRV confirmation forwarded on reads,
+    including how it binds to a cluster and log generation and is verified
+    across GRV proxy replacement and rolling upgrades.
 
 ## 18. Figures
 
